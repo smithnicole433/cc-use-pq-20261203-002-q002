@@ -48,6 +48,10 @@ export function getId(db, route, id) {
   return unpack(db.one(`SELECT ${fields} FROM packets WHERE route=? AND id=?`, route, id));
 }
 
+export function allPackets(db, route) {
+  return db.all(`SELECT ${fields} FROM packets WHERE route=? ORDER BY seq`, route).map(unpack);
+}
+
 export function buffered(db, route, after, limit) {
   return db.all(`SELECT ${fields} FROM packets WHERE route=? AND seq>? AND state IN ('buffered','held')
     ORDER BY seq LIMIT ?`, route, after, limit).map(unpack);

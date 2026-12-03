@@ -1,10 +1,19 @@
 import { holds, packet } from '../wire/envelope.js';
-import { demand, hashText, instant, label, member, shape, text } from '../wire/value.js';
-import { advance, appendPacket, freeze, getAt, getId, setDisposition, stream } from '../ledger/state.js';
-import { dispositionFor, lastFor, signReceipt } from '../ledger/receipt.js';
+import { canonical, demand, hashText, instant, label, member, shape, text } from '../wire/value.js';
+import { advance, allPackets, appendPacket, freeze, getAt, getId, setDisposition, stream } from '../ledger/state.js';
+import { dispositionFor, lastFor, receiptAt, signReceipt } from '../ledger/receipt.js';
+import {
+  allRevocationMatches, affectedRouteKeys, appendSecurityEvent, createCorrection,
+  findRevocationMatch, latestCorrection, loadRevocations, parseRevocation,
+  recoverEvent, revocationRef, validateRevocationTargets
+} from '../ledger/security.js';
 
 function authenticatedFact(item) {
   return { digest: item.digest, claim: item.claims, signature: item.signature, pin: item.pin };
+}
+
+function scopeOf(item) {
+  return { station: item.claims.from, keyId: item.claims.keyId, stream: item.claims.stream, seq: item.sequence };
 }
 
 function freezeAt(db, seal, item, kind, at, facts) {
@@ -38,9 +47,15 @@ export function drain(db, seal, route, at) {
       });
       return;
     }
-    if (next.holds.length > 0) {
+    const match = findRevocationMatch(loadRevocations(db), scopeOf(next));
+    const reasons = [...next.holds];
+    if (match && !reasons.includes('credential_revoked')) {
+      reasons.push('credential_revoked');
+    }
+    if (reasons.length > 0) {
       setDisposition(db, next, 'held');
-      signReceipt(db, seal, next, 'held', at, { reasons: next.holds });
+      const detail = match ? { reasons, revocation: revocationRef(match) } : { reasons: next.holds };
+      signReceipt(db, seal, next, 'held', at, detail);
       return;
     }
     release(db, seal, current, next, at, { source: 'policy', verifiedAt: next.firstSeen });
@@ -58,12 +73,16 @@ function response(db, route, id, replayed = false) {
   const current = stream(db, route);
   const outcome = dispositionFor(db, route, id);
   const last = lastFor(db, route, id);
+  const item = getId(db, route, id);
+  const match = item ? findRevocationMatch(loadRevocations(db), scopeOf(item)) : null;
   return {
     receipt: outcome,
     alert: last?.statement.kind === 'frozen' ? last : null,
     watermark: current.sequence,
     frozen: current.frozen,
-    replayed
+    replayed,
+    revocation: revocationRef(match),
+    correction: latestCorrection(db, route, id)
   };
 }
 
@@ -95,7 +114,13 @@ export function receive(db, trust, seal, pin, body, at) {
     }
     demand(claims.seq > current.sequence && claims.seq <= current.sequence + route.maxAhead,
       'window_exceeded', '来件序号超出安全暂存窗口', 409);
-    const item = appendPacket(db, route.key, envelope, at, pin, reasons);
+    const records = loadRevocations(db);
+    const revocation = findRevocationMatch(records, scopeOf({ claims, sequence: claims.seq }));
+    const itemReasons = [...reasons];
+    if (revocation && !itemReasons.includes('credential_revoked')) {
+      itemReasons.push('credential_revoked');
+    }
+    const item = appendPacket(db, route.key, envelope, at, pin, itemReasons);
     if (item.sequence > current.sequence + 1) {
       bufferedDisposition(db, seal, item, at);
     }
@@ -118,7 +143,7 @@ export function readReceipt(db, trust, pin, streamId, itemId) {
 export function reviewHeld(db, trust, seal, source, streamId, raw, at) {
   const route = trust.route(label(source, '来源站'), label(streamId, '传输流')).key;
   instant(at, '复核时间');
-  shape(raw, ['id', 'digest', 'decision', 'operator', 'reason']);
+  shape(raw, ['id', 'digest', 'decision', 'operator', 'reason'], ['revocationId']);
   const id = label(raw.id, '材料编号');
   const digest = hashText(raw.digest, '来件摘要');
   const decision = member(raw.decision, '处置决定', ['release', 'deny']);
@@ -128,6 +153,13 @@ export function reviewHeld(db, trust, seal, source, streamId, raw, at) {
     const current = stream(db, route);
     const item = getId(db, route, id);
     demand(item && item.digest === digest, 'review_stale', '待复核材料或摘要已变化', 409);
+    const revocationMatches = (() => {
+      if (item.state !== 'held') {
+        return [];
+      }
+      return allRevocationMatches(loadRevocations(db), scopeOf(item));
+    })();
+    const activeRevocation = revocationMatches[0] ?? null;
     const previous = dispositionFor(db, route, id);
     if ((item.state === 'released' || item.state === 'denied') && previous?.statement.detail.operator === operator
         && previous.statement.detail.reason === reason && previous.statement.detail.decision === decision) {
@@ -135,11 +167,26 @@ export function reviewHeld(db, trust, seal, source, streamId, raw, at) {
     }
     demand(current && !current.frozen && item.state === 'held' && item.sequence === current.sequence + 1,
       'review_stale', '当前状态无法按本次复核提交', 409);
+    if (decision === 'release') {
+      if (activeRevocation) {
+        const clearedId = typeof raw.revocationId === 'string' ? raw.revocationId : '';
+        demand(/^[a-z][a-z0-9-]{0,47}$/.test(clearedId)
+          && revocationMatches.some(match => match.record.id === clearedId),
+          'review_stale', '受撤回影响的材料须凭对应撤回编号明确放行', 409);
+      } else {
+        demand(item.holds.length === 1 && item.holds[0] === 'local_review',
+          'hard_hold', '协议或媒介校验拦截的来件不能放行', 409);
+      }
+    }
     const detail = { decision, operator, reason, priorHold: item.holds };
+    if (activeRevocation) {
+      detail.revocation = revocationRef(activeRevocation);
+      if (decision === 'release') {
+        detail.revocationCleared = raw.revocationId;
+      }
+    }
     let reviewed;
     if (decision === 'release') {
-      demand(item.holds.length === 1 && item.holds[0] === 'local_review',
-        'hard_hold', '协议或媒介校验拦截的来件不能放行', 409);
       reviewed = release(db, seal, current, item, at, detail);
     } else {
       reviewed = signReceipt(db, seal, item, 'denied', at, detail);
@@ -149,4 +196,57 @@ export function reviewHeld(db, trust, seal, source, streamId, raw, at) {
     drain(db, seal, route, at);
     return { ...response(db, route, id), reviewed };
   });
+}
+
+export function revokeRegistration(db, trust, seal, raw, at) {
+  instant(at, '撤回登记时间');
+  const record = parseRevocation(raw);
+  validateRevocationTargets(trust, record.targets);
+  const routeKeys = affectedRouteKeys(trust, record.targets);
+  const outcome = db.write(() => {
+    const existingRow = db.one("SELECT * FROM security_events WHERE kind='revocation' AND revocation_id=?", record.id);
+    if (existingRow) {
+      const existing = recoverEvent(existingRow);
+      const sameContent = existing.statement.operator === record.operator
+        && existing.statement.reason === record.reason
+        && canonical(existing.statement.targets) === canonical(record.targets);
+      demand(sameContent, 'revocation_conflict', '同一撤回编号对应不同的撤回内容', 409);
+      return { revocation: existing, replayed: true, effects: { corrections: [], pending: [], matched: [] } };
+    }
+    const statement = { kind: 'revocation', ...record, at };
+    const proof = appendSecurityEvent(db, seal, { kind: 'revocation', revocationId: record.id, at, statement });
+    const storedRecord = {
+      id: record.id, index: proof.index, at, operator: record.operator,
+      reason: record.reason, targets: record.targets
+    };
+    const effects = { corrections: [], pending: [], matched: [] };
+    for (const routeKey of routeKeys) {
+      for (const item of allPackets(db, routeKey)) {
+        const match = findRevocationMatch([storedRecord], scopeOf(item));
+        if (!match) {
+          continue;
+        }
+        effects.matched.push({ route: routeKey, id: item.id, sequence: item.sequence, state: item.state });
+        if (item.state === 'released') {
+          const original = receiptAt(db, item.releasedAtIndex);
+          demand(original?.statement?.kind === 'released',
+            'revocation_history', '已交付材料缺少原放行回执，无法登记更正', 409);
+          const correction = createCorrection(db, seal, proof, storedRecord, item, original, at);
+          effects.corrections.push({
+            index: correction.index, route: routeKey, id: item.id,
+            sequence: item.sequence, originalIndex: original.index
+          });
+        } else if (item.state === 'buffered' || item.state === 'held') {
+          effects.pending.push({ route: routeKey, id: item.id, sequence: item.sequence, state: item.state });
+        }
+      }
+    }
+    return { revocation: proof, replayed: false, effects };
+  });
+  db.write(() => {
+    for (const routeKey of routeKeys) {
+      drain(db, seal, routeKey, at);
+    }
+  });
+  return { ...outcome, routes: routeKeys };
 }

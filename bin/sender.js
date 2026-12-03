@@ -53,7 +53,16 @@ async function main() {
       result.error?.code ?? 'receipt_missing', result.error?.message ?? '网关未返回可验证凭据', result.status);
     const note = result.data.alert ?? result.data.receipt;
     const recorded = sender.observe(stream, id, note);
-    console.log(JSON.stringify(recorded, null, 2));
+    if (result.data.correction) {
+      const noticed = sender.observeCorrection(stream, id, result.data.correction);
+      console.log(JSON.stringify({
+        ...recorded,
+        correction: noticed.correction,
+        correctionReplayed: noticed.replayed
+      }, null, 2));
+    } else {
+      console.log(JSON.stringify(recorded, null, 2));
+    }
   } finally {
     sender.close();
   }

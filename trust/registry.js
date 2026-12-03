@@ -110,6 +110,26 @@ export function buildTrust(raw) {
       demand(found, 'route_unknown', '传输流未登记', 403);
       return found;
     },
+    routes() {
+      return [...routes.values()].map(route => ({ ...route, mediaTypes: [...route.mediaTypes] }));
+    },
+    station(id) {
+      const found = stations.get(id);
+      demand(found, 'station_not_allowed', '接收站未登记该证书', 403);
+      return {
+        id: found.id,
+        certificatePins: [...found.certificatePins],
+        keyIds: [...found.keys.keys()],
+        keyFingerprint(keyId) {
+          return found.keys.get(keyId)?.fingerprint ?? null;
+        }
+      };
+    },
+    credential(stationId, keyId) {
+      const station = stations.get(stationId);
+      const key = station?.keys.get(keyId);
+      return key ? { id: keyId, fingerprint: key.fingerprint, notBefore: key.notBefore, notAfter: key.notAfter } : null;
+    },
     fromCertificate(pinned) {
       const station = byPin.get(pinned);
       demand(station, 'station_not_allowed', '接收站未登记该证书', 403);

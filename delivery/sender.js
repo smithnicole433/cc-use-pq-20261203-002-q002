@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS outgoing (
   document TEXT NOT NULL,
   observed TEXT,
   observed_idx INTEGER,
+  corrections TEXT NOT NULL DEFAULT '[]',
   state TEXT CHECK (state IN ('buffered','held','released','denied','frozen')),
   PRIMARY KEY (stream,seq),
   UNIQUE (stream,id),
@@ -26,6 +27,13 @@ CREATE TABLE IF NOT EXISTS outgoing (
   CHECK ((state IS NULL) = (observed IS NULL))
 ) STRICT;
 `;
+
+function migrateSender(db) {
+  const columns = db.prepare('PRAGMA table_info(outgoing)').all();
+  if (!columns.some(column => column.name === 'corrections')) {
+    db.exec("ALTER TABLE outgoing ADD COLUMN corrections TEXT NOT NULL DEFAULT '[]'");
+  }
+}
 
 function normalizeIdentity(settings, privateKey) {
   shape(settings, ['source', 'destination', 'keyId', 'streams']);
@@ -53,6 +61,7 @@ function openFile(file, identity) {
   try {
     db.exec('PRAGMA busy_timeout=4000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; BEGIN IMMEDIATE');
     db.exec(schema);
+    migrateSender(db);
     db.prepare('INSERT OR IGNORE INTO identity(id,binding) VALUES(1,?)').run(identity.binding);
     const stored = db.prepare('SELECT binding FROM identity WHERE id=1').get();
     demand(stored.binding === identity.binding, 'sender_binding', '发送簿绑定身份已变更', 409);
@@ -71,6 +80,7 @@ function summary(row) {
     stream: row.stream,
     digest: row.digest,
     receipt: row.observed && JSON.parse(row.observed),
+    corrections: row.corrections ? JSON.parse(row.corrections) : [],
     state: row.state ?? 'staged'
   };
 }
@@ -180,6 +190,31 @@ export function openSender(file, settings, privateKey, receiptSeal, now = () => 
         db.prepare(`UPDATE outgoing SET observed=?,observed_idx=?,state=? WHERE stream=? AND id=?`)
           .run(JSON.stringify(proof), proof.index, next, row.stream, row.id);
         return summary(lookup(stream, id));
+      });
+    },
+    observeCorrection(stream, id, notice) {
+      return within(() => {
+        const row = lookup(stream, id);
+        demand(notice && verifyReceipt(notice, receiptSeal), 'unverified_correction', '更正提示的印鉴无法验证', 409);
+        const note = notice.statement;
+        demand(note && note.kind === 'correction', 'correction_kind', '更正提示类型无效', 409);
+        const claims = JSON.parse(row.document).claims;
+        demand(note.receiver === identity.destination && note.from === identity.source && note.stream === row.stream
+          && note.id === row.id && note.sequence === row.seq && note.messageDigest === row.digest
+          && note.payloadDigest === claims.payloadDigest,
+        'correction_binding', '更正提示不属于本地发件', 409);
+        if (row.observed_idx !== null) {
+          demand(note.original?.index === row.observed_idx, 'correction_original',
+            '更正提示未对应本地已保存的原回执', 409);
+        }
+        const stored = JSON.parse(row.corrections ?? '[]');
+        if (stored.some(item => item.digest === notice.digest)) {
+          return { recorded: summary(row), correction: notice, replayed: true };
+        }
+        stored.push(notice);
+        db.prepare('UPDATE outgoing SET corrections=? WHERE stream=? AND id=?')
+          .run(JSON.stringify(stored), row.stream, row.id);
+        return { recorded: summary(lookup(stream, id)), correction: notice, replayed: false };
       });
     },
     close() {

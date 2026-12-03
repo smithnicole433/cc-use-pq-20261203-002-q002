@@ -50,6 +50,80 @@ CREATE TABLE signed_receipts (
   seal TEXT NOT NULL
 ) STRICT;
 CREATE INDEX receipts_by_packet ON signed_receipts(route, id, idx);
+
+-- 运行时安全台账：撤回登记与其引发的更正提示使用独立哈希链，
+-- 不改动启动时固定信任目录绑定，也不改写既有签收链。
+CREATE TABLE security_events (
+  idx INTEGER PRIMARY KEY,
+  kind TEXT NOT NULL CHECK (kind IN ('revocation','correction')),
+  revocation_id TEXT,
+  route TEXT,
+  material_id TEXT,
+  seq INTEGER,
+  at TEXT NOT NULL,
+  prior TEXT NOT NULL,
+  digest TEXT NOT NULL UNIQUE,
+  body_json TEXT NOT NULL,
+  signature TEXT NOT NULL,
+  seal TEXT NOT NULL
+) STRICT;
+CREATE INDEX security_by_revocation ON security_events(revocation_id, idx);
+CREATE INDEX security_by_material ON security_events(route, material_id, idx);
+
+-- 交付去向登记：导出取件时记录去向与对应签发凭据；
+-- 旧库没有记录的材料在查询时呈现为 unknown。
+CREATE TABLE deliveries (
+  idx INTEGER PRIMARY KEY,
+  route TEXT NOT NULL,
+  material_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  receipt_index INTEGER NOT NULL,
+  message_digest TEXT NOT NULL,
+  payload_digest TEXT NOT NULL,
+  key_id TEXT NOT NULL,
+  key_fingerprint TEXT,
+  pin TEXT NOT NULL,
+  destination TEXT,
+  operator TEXT NOT NULL,
+  at TEXT NOT NULL
+) STRICT;
+CREATE INDEX deliveries_by_material ON deliveries(route, material_id, idx);
+`;
+
+const SECURITY_SCHEMA = `
+CREATE TABLE IF NOT EXISTS security_events (
+  idx INTEGER PRIMARY KEY,
+  kind TEXT NOT NULL CHECK (kind IN ('revocation','correction')),
+  revocation_id TEXT,
+  route TEXT,
+  material_id TEXT,
+  seq INTEGER,
+  at TEXT NOT NULL,
+  prior TEXT NOT NULL,
+  digest TEXT NOT NULL UNIQUE,
+  body_json TEXT NOT NULL,
+  signature TEXT NOT NULL,
+  seal TEXT NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS security_by_revocation ON security_events(revocation_id, idx);
+CREATE INDEX IF NOT EXISTS security_by_material ON security_events(route, material_id, idx);
+
+CREATE TABLE IF NOT EXISTS deliveries (
+  idx INTEGER PRIMARY KEY,
+  route TEXT NOT NULL,
+  material_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  receipt_index INTEGER NOT NULL,
+  message_digest TEXT NOT NULL,
+  payload_digest TEXT NOT NULL,
+  key_id TEXT NOT NULL,
+  key_fingerprint TEXT,
+  pin TEXT NOT NULL,
+  destination TEXT,
+  operator TEXT NOT NULL,
+  at TEXT NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS deliveries_by_material ON deliveries(route, material_id, idx);
 `;
 
 export function connect(file, fingerprint) {
@@ -58,11 +132,14 @@ export function connect(file, fingerprint) {
     sqlite.exec('PRAGMA busy_timeout=4000; PRAGMA foreign_keys=ON;');
     sqlite.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; BEGIN IMMEDIATE;');
     const version = sqlite.prepare('PRAGMA user_version').get().user_version;
-    demand(version === 0 || version === 1, 'unsupported_store', '不支持的传输库版本', 500);
+    demand(version === 0 || version === 1 || version === 2, 'unsupported_store', '不支持的传输库版本', 500);
     if (version === 0) {
       sqlite.exec(SCHEMA);
       sqlite.prepare('INSERT INTO bindings(id,fingerprint) VALUES(1,?)').run(fingerprint);
-      sqlite.exec('PRAGMA user_version=1');
+      sqlite.exec('PRAGMA user_version=2');
+    } else if (version === 1) {
+      sqlite.exec(SECURITY_SCHEMA);
+      sqlite.exec('PRAGMA user_version=2');
     }
     const binding = sqlite.prepare('SELECT fingerprint FROM bindings WHERE id=1').get();
     demand(binding?.fingerprint === fingerprint, 'trust_binding_changed',

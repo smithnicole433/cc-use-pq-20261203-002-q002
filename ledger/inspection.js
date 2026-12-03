@@ -3,6 +3,9 @@ import { canonical, demand, label, safeNum, sha, shape } from '../wire/value.js'
 import { auditReceiptProjection, dispositionFor, receiptAt, receiptPage, verifyReceipt } from './receipt.js';
 import { authenticateRetained, verifyFreeze } from './provenance.js';
 import { buffered, getAt, getId, pageReleased, stream } from './state.js';
+import {
+  findRevocationMatch, latestCorrection, loadRevocations, revocationRef, verifySecurityChain
+} from './security.js';
 
 function filterPage(raw, afterLabel = '游标', defaultLimit = 25) {
   shape(raw, [], ['after', 'limit']);
@@ -31,7 +34,14 @@ export function listHolding(db, trust, from, streamId, filters) {
   const route = trust.route(label(from, '来源站'), label(streamId, '传输流')).key;
   return db.read(() => {
     const data = buffered(db, route, after, limit + 1);
-    const items = data.slice(0, limit).map(present);
+    const records = loadRevocations(db);
+    const items = data.slice(0, limit).map(item => {
+      const match = findRevocationMatch(records, {
+        station: item.claims.from, keyId: item.claims.keyId,
+        stream: item.claims.stream, seq: item.sequence
+      });
+      return { ...present(item), revocation: revocationRef(match) };
+    });
     return { stream: stream(db, route), items, next: data.length > limit ? items.at(-1).sequence : null };
   });
 }
@@ -48,13 +58,14 @@ function linked(db, receipt) {
   return predecessor && receipt.previous === predecessor;
 }
 
-export function releasedMaterials(db, trust, from, streamId, filters) {
+export function releasedMaterials(db, trust, from, streamId, filters, delivery = null, at = null) {
   const { after, limit } = filterPage(filters, '回执游标', 10);
   demand(limit <= 20, 'export_limit', '单次最多导出 20 件材料');
   const route = trust.route(label(from, '来源站'), label(streamId, '传输流')).key;
-  return db.read(() => {
+  const page = db.read(() => {
     const current = stream(db, route);
     demand(!current?.frozen, 'stream_frozen', '保全中的传输流不能导出', 409);
+    const records = loadRevocations(db);
     const rows = pageReleased(db, route, after, limit + 1);
     const items = rows.slice(0, limit).map(item => {
       const proof = receiptAt(db, item.releasedAtIndex);
@@ -62,10 +73,177 @@ export function releasedMaterials(db, trust, from, streamId, filters) {
       demand(proof?.statement.kind === 'released' && ownReceipt(proof, item, trust.localStation)
         && verifyReceipt(proof, trust.seal) && linked(db, proof),
       'export_integrity', '导出材料或放行凭据的完整性校验失败', 409);
-      return { ...present(item), content: verified.bytes.toString('base64'), receipt: proof };
+      const match = findRevocationMatch(records, {
+        station: item.claims.from, keyId: item.claims.keyId,
+        stream: item.claims.stream, seq: item.sequence
+      });
+      return {
+        ...present(item),
+        keyId: item.claims.keyId,
+        pin: item.pin,
+        content: verified.bytes.toString('base64'),
+        receipt: proof,
+        revocation: revocationRef(match),
+        correction: latestCorrection(db, route, item.id)
+      };
     });
     return { items, next: rows.length > limit ? items.at(-1).receipt.index : null };
   });
+  if (delivery?.destination) {
+    demand(at, 'delivery_time', '交付登记缺少时间戳', 500);
+    db.write(() => {
+      for (const item of page.items) {
+        const key = trust.credential(from, item.keyId);
+        db.run(`INSERT INTO deliveries
+          (route,material_id,seq,receipt_index,message_digest,payload_digest,key_id,key_fingerprint,pin,destination,operator,at)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+        route, item.id, item.sequence, item.receipt.index, item.digest, item.payloadDigest,
+        item.keyId, key?.fingerprint ?? null, item.pin, delivery.destination, delivery.operator, at);
+      }
+    });
+  }
+  return page;
+}
+
+function deliveryView(db, row, trust) {
+  const [station] = row.route.split('/');
+  const credential = trust.credential(station, row.key_id);
+  const proof = receiptAt(db, row.receipt_index);
+  return {
+    index: row.idx,
+    at: row.at,
+    destination: row.destination,
+    operator: row.operator,
+    route: row.route,
+    id: row.material_id,
+    sequence: row.seq,
+    receiptIndex: row.receipt_index,
+    messageDigest: row.message_digest,
+    payloadDigest: row.payload_digest,
+    credential: { id: row.key_id, fingerprint: row.key_fingerprint ?? credential?.fingerprint ?? null },
+    receiptVerified: proof ? verifyReceipt(proof, trust.seal) : false,
+    pin: row.pin
+  };
+}
+
+export function listDeliveries(db, trust, from, streamId, materialId = null) {
+  const source = label(from, '来源站');
+  const streamName = label(streamId, '传输流');
+  const route = trust.route(source, streamName).key;
+  return db.read(() => {
+    if (materialId) {
+      const id = label(materialId, '材料编号');
+      const item = getId(db, route, id);
+      demand(item, 'material_absent', '未找到该流登记的材料', 404);
+      const rows = db.all('SELECT * FROM deliveries WHERE route=? AND material_id=? ORDER BY idx', route, id);
+      const records = loadRevocations(db);
+      const match = findRevocationMatch(records, {
+        station: item.claims.from, keyId: item.claims.keyId,
+        stream: item.claims.stream, seq: item.sequence
+      });
+      const releaseProof = item.releasedAtIndex ? receiptAt(db, item.releasedAtIndex) : null;
+      return {
+        route,
+        id,
+        state: item.state,
+        registered: rows.length > 0,
+        destination: rows.length > 0 ? rows.at(-1).destination : 'unknown',
+        credential: {
+          id: item.claims.keyId,
+          fingerprint: trust.credential(item.claims.from, item.claims.keyId)?.fingerprint ?? null
+        },
+        pin: item.pin,
+        payloadDigest: item.claims.payloadDigest,
+        receipt: releaseProof,
+        receiptVerified: releaseProof ? verifyReceipt(releaseProof, trust.seal) : false,
+        revocation: revocationRef(match),
+        correction: latestCorrection(db, route, id),
+        entries: rows.map(row => deliveryView(db, row, trust))
+      };
+    }
+    const rows = db.all('SELECT * FROM deliveries WHERE route=? ORDER BY idx', route);
+    return {
+      route,
+      entries: rows.map(row => deliveryView(db, row, trust)),
+      next: null
+    };
+  });
+}
+
+export function listRevocationView(db) {
+  return db.read(() => ({
+    revocations: loadRevocations(db).map(record => ({
+      id: record.id,
+      index: record.index,
+      at: record.at,
+      operator: record.operator,
+      reason: record.reason,
+      targets: record.targets
+    }))
+  }));
+}
+
+export function securityStatus(db, trust, source = null) {
+  const routes = source === null ? trust.routes()
+    : trust.routes().filter(route => route.from === label(source, '来源站'));
+  return db.read(() => {
+    const records = loadRevocations(db);
+    const perRoute = routes.map(route => {
+      const current = stream(db, route.key);
+      const packets = db.all(`SELECT route,id,seq,digest,prior,state,claim_json,signature,pin,first_seen,holds_json,release_order
+        FROM packets WHERE route=? ORDER BY seq`, route.key)
+        .map(row => ({
+          route: row.route, id: row.id, sequence: row.seq, digest: row.digest,
+          state: row.state, claims: JSON.parse(row.claim_json), pin: row.pin,
+          firstSeen: row.first_seen, holds: JSON.parse(row.holds_json),
+          releasedAtIndex: row.release_order
+        }));
+      const bucket = {
+        route: route.key, source: route.from, stream: route.stream,
+        watermark: current?.sequence ?? 0, frozen: Boolean(current?.frozen),
+        pendingReview: [], deliveredNeedingNotice: [], denied: [], available: []
+      };
+      for (const item of packets) {
+        const match = findRevocationMatch(records, {
+          station: item.claims.from, keyId: item.claims.keyId,
+          stream: item.claims.stream, seq: item.sequence
+        });
+        const base = {
+          id: item.id, sequence: item.sequence, digest: item.digest, state: item.state,
+          holds: item.holds, keyId: item.claims.keyId, mediaType: item.claims.mediaType,
+          handling: item.claims.handling, firstSeen: item.firstSeen
+        };
+        if (!match) {
+          if (item.state === 'released') {
+            bucket.available.push({ ...base, receiptIndex: item.releasedAtIndex });
+          }
+          continue;
+        }
+        const ref = revocationRef(match);
+        if (item.state === 'released') {
+          bucket.deliveredNeedingNotice.push({
+            ...base, revocation: ref, receiptIndex: item.releasedAtIndex,
+            correction: latestCorrection(db, route.key, item.id)
+          });
+        } else if (item.state === 'denied') {
+          bucket.denied.push({ ...base, revocation: ref });
+        } else {
+          bucket.pendingReview.push({ ...base, revocation: ref });
+        }
+      }
+      return bucket;
+    });
+    return {
+      revocations: records.map(record => ({
+        id: record.id, at: record.at, operator: record.operator, reason: record.reason, targets: record.targets
+      })),
+      routes: perRoute
+    };
+  });
+}
+
+export function auditSecurity(db, trust) {
+  return db.read(() => verifySecurityChain(db, trust));
 }
 
 function eventName(receipt) {

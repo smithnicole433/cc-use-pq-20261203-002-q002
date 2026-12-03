@@ -1,11 +1,14 @@
 import { readFileSync, statSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { connect } from '../ledger/database.js';
-import { listHolding, releasedMaterials, verifyLedger, watermarkAudit } from '../ledger/inspection.js';
+import {
+  auditSecurity, listDeliveries, listHolding, listRevocationView,
+  releasedMaterials, securityStatus, verifyLedger, watermarkAudit
+} from '../ledger/inspection.js';
 import { createSeal, verifyReceipt } from '../ledger/receipt.js';
 import { buildTrust } from '../trust/registry.js';
 import { demand, parseJson, safeNum, shape, text } from '../wire/value.js';
-import { readReceipt, receive, reviewHeld } from './ingress.js';
+import { readReceipt, receive, revokeRegistration, reviewHeld } from './ingress.js';
 
 function readLocal(path, max) {
   const info = statSync(path);
@@ -65,17 +68,38 @@ export function openGateway(settings, now = () => new Date().toISOString()) {
     review(from, streamId, details) {
       return reviewHeld(db, trust, seal(), from, streamId, details, now());
     },
+    revoke(details) {
+      return revokeRegistration(db, trust, seal(), details, now());
+    },
+    registerRevocation(details) {
+      return this.revoke(details);
+    },
+    revocations() {
+      return listRevocationView(db);
+    },
+    securityStatus(source = null) {
+      return securityStatus(db, trust, source);
+    },
+    status(source = null) {
+      return this.securityStatus(source);
+    },
     holdings(from, streamId, filters = {}) {
       return listHolding(db, trust, from, streamId, filters);
     },
-    export(from, streamId, filters = {}) {
-      return releasedMaterials(db, trust, from, streamId, filters);
+    export(from, streamId, filters = {}, delivery = null) {
+      return releasedMaterials(db, trust, from, streamId, filters, delivery, now());
+    },
+    deliveries(from, streamId, materialId = null) {
+      return listDeliveries(db, trust, from, streamId, materialId);
     },
     audit(filters = {}) {
       return verifyLedger(db, trust, filters);
     },
     auditStream(from, streamId, filters = {}) {
       return watermarkAudit(db, trust, from, streamId, filters);
+    },
+    auditSecurity() {
+      return auditSecurity(db, trust);
     },
     verifySignature(proof) {
       return verifyReceipt(proof, trust.seal);
